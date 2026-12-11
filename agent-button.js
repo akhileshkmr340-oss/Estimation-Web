@@ -147,6 +147,8 @@
   async function atUpload(list) {
     const names = (list || []).map((f) => f && f.name).filter((n) => n && TENDER_FILE.test(n));
     if (!names.length) return list;
+    const asBoq = await pdfBoqOffer(list, names);
+    if (asBoq) return asBoq;
     const specs = [];
     try { for (const n of names) if (await isSpec(n, chosen.get(n))) specs.push(n); } catch (_) { return list; }
     const key = specs.slice().sort().join('|');
@@ -208,6 +210,70 @@
       await doc.destroy();
     } catch (_) { /* unreadable here: not offered */ }
     return sld;
+  }
+
+  // A BOQ printed to PDF and chosen in the app: the app reads a PDF as text, so its Excel does not
+  // keep the PDF's table (the user, 2026-12-11: "unable to convert PDF BOQ to EXCEL with exactly
+  // same as PDF"). agent/pdf-boq.js rebuilds the table from the PDF's ruled lines; offered are the
+  // 7 steps on it (the agent page sends it as that Excel), or the Excel itself.
+  let pdfBoqLib = null;
+  function loadPdfBoq() {
+    pdfBoqLib ||= new Promise((resolve, reject) => {
+      if (window.PdfBoq) return resolve(window.PdfBoq);
+      const s = document.createElement('script');
+      s.src = new URL('agent/pdf-boq.js?v=1', document.baseURI).href;
+      s.onload = () => (window.PdfBoq ? resolve(window.PdfBoq) : reject(new Error('pdf-boq')));
+      s.onerror = () => {
+        pdfBoqLib = null;
+        reject(new Error('pdf-boq'));
+      };
+      document.head.append(s);
+    });
+    return pdfBoqLib;
+  }
+  async function pdfBoqOffer(list, names) {
+    const pdfs = names.filter((n) => /\.pdf$/i.test(n) && chosen.get(n));
+    if (!pdfs.length) return null;
+    const found = [];
+    try {
+      const P = await loadPdfBoq();
+      const lib = await loadPdf();
+      for (const n of pdfs) {
+        const pages = await P.readPdf(lib, chosen.get(n).slice(0));
+        if (!P.isBoq(pages)) continue;
+        const wb = P.workbook(pages);
+        const lines = wb.sheets.reduce((k, s) => k + s.rows.filter((r) => typeof r[0] === 'number').length, 0);
+        if (wb.sheets.length) found.push({ name: n, wb, lines });
+      }
+    } catch (e) {
+      console.warn('PDF BOQ check failed:', e);
+      return null;
+    }
+    if (!found.length) return null;
+    const key = `pdfboq:${found.map((f) => f.name).sort().join('|')}`;
+    if (decided.has(key)) return null;
+    const go = await ask(`<b>${found.length > 1 ? 'These PDFs are BOQs' : 'This PDF is a BOQ'}</b><br>The AI agent turns ${found.length > 1 ? 'them' : 'it'} into Excel laid out exactly as the PDF, then runs your 7 steps on every line and returns the BOQ priced in the same layout:` +
+      `<ul>${found.map((f) => `<li>${esc(f.name)}: ${f.lines} lines (${f.wb.sheets.map((s) => esc(s.name)).join(', ')})</li>`).join('')}</ul>` +
+      'The app itself reads a PDF as text and its Excel does not keep the PDF\'s table.',
+      [{ label: 'Run the 7 steps', value: 'tender', main: true }, { label: 'Download the Excel', value: 'excel' }, { label: 'Read in the app', value: 'app' }]);
+    if (!go) return null;
+    decided.add(key);
+    if (go === 'excel') {
+      for (const f of found) {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([f.wb.bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+        a.download = f.name.replace(/\.pdf$/i, '.xlsx');
+        document.body.append(a);
+        a.click();
+        a.remove();
+      }
+      return list;
+    }
+    if (go === 'tender') {
+      toTender({ names, specs: found.map((f) => f.name) }, project);
+      return [];
+    }
+    return list;
   }
 
   let pdfjs = null;

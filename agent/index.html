@@ -90,8 +90,8 @@
         <label><input type="radio" name="kind" value="spec"> Specification (all 7 steps)</label>
         <label><input type="radio" name="kind" value="tender"> Tender (all 7 steps)</label>
       </div>
-      <label for="file" id="fileLabel">Client BOQ files (.xlsx, one or more)</label>
-      <input id="file" type="file" accept=".xlsx" multiple>
+      <label for="file" id="fileLabel">Client BOQ files (.xlsx, or a BOQ printed to PDF; one or more)</label>
+      <input id="file" type="file" accept=".xlsx,.pdf" multiple>
       <div id="specOnly" class="hidden">
         <label for="specText">Or paste the specification (any length)</label>
         <textarea id="specText" placeholder="Paste the specification or scope here: clauses, ratings, quantities, options, makes..."></textarea>
@@ -189,6 +189,7 @@
 <script src="../accounts-config.js"></script>
 <script src="../firebase/firebase-app-compat.js"></script>
 <script src="../firebase/firebase-auth-compat.js"></script>
+<script src="pdf-boq.js?v=1"></script>
 <script>
 (function () {
   'use strict';
@@ -753,6 +754,44 @@
   const PICTURE_BELOW = 15;
   // One reading of a tender PDF: its text page by page, and for an SLD also its text with
   // positions and the pages to send as pictures.
+  // A PDF whose pages are a BOQ table (ruled cells, a Description column, numbered lines): the
+  // same table as an Excel workbook, laid out as the PDF (pdf-boq.js), so the agent reads every
+  // line as a client Excel BOQ (2026-12-11: "Unpriced BOQ.pdf" had come back as 54 made-up lines
+  // instead of its 225). { name, bytes, sheets, everyPage } or null.
+  async function pdfBoq(file) {
+    if (!window.PdfBoq) return null;
+    try {
+      const lib = await loadPdfjs();
+      const pages = await PdfBoq.readPdf(lib, new Uint8Array(await file.arrayBuffer()));
+      if (!PdfBoq.isBoq(pages)) return null;
+      const wb = PdfBoq.workbook(pages);
+      if (!wb.sheets.length) return null;
+      // Pages with text but no table (a specification or terms) still go as text.
+      const everyPage = pages.every((p) => !p.items.length || PdfBoq.grid(p));
+      return { name: `${file.name.replace(/\.pdf$/i, '')}.xlsx`, bytes: wb.bytes, sheets: wb.sheets, everyPage };
+    } catch (e) {
+      console.warn('PDF BOQ not read as a table:', e);
+      return null;
+    }
+  }
+  // A link under the form to save the Excel made from a PDF BOQ.
+  function offerWorkbook(x) {
+    let box = $('pdfExcel');
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'pdfExcel';
+      box.className = 'hint';
+      $('startError').after(box);
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([x.bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+    a.download = x.name;
+    a.textContent = `Download ${x.name}`;
+    const lines = x.sheets.reduce((n, s) => n + s.rows.filter((r) => typeof r[0] === 'number').length, 0);
+    const p = document.createElement('div');
+    p.append(`Your PDF BOQ as Excel, laid out as the PDF (${x.sheets.map((s) => s.name).join(', ')}; ${lines} numbered lines): `, a);
+    box.append(p);
+  }
   async function tenderPdf(file, progress = () => {}) {
     const lib = await loadPdfjs();
     const doc = await lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
@@ -833,8 +872,18 @@
         $('startBtn').textContent = `Sending file ${n + 1} of ${files.length}...`;
         if (f.pages) await call('agentTenderFile', { batch, n, name: f.name, pages: f.pages }); // pasted text
         else if (/\.pdf$/i.test(f.name)) {
+          // A BOQ printed to PDF goes as its Excel: every line is read and priced, and the BOQ
+          // comes back priced in the PDF's own layout.
+          $('startBtn').textContent = `File ${n + 1} of ${files.length}: looking for a BOQ table...`;
+          const boq = await pdfBoq(f);
+          if (boq) {
+            await call('agentTenderFile', { batch, n, name: boq.name, data: toBase64(boq.bytes) });
+            offerWorkbook(boq);
+            if (boq.everyPage) continue;
+          }
           const read = await tenderPdf(f, (t) => { $('startBtn').textContent = `File ${n + 1} of ${files.length}, ${t}...`; });
           await call('agentTenderFile', { batch, n, name: f.name, pages: read.pages });
+          if (boq) continue;
           // An SLD drawing also sends its text with positions, for its boards' feeders.
           if (read.layout && read.layout.some((p) => p.length >= PICTURE_BELOW)) await call('agentTenderFile', { batch, n, name: f.name, layout: read.layout });
           if (read.pictures.length) pictures += await sendPictures(read.doc, f.name, read.pictures, pictureBatch, pictures, (t) => { $('startBtn').textContent = t; });
@@ -892,6 +941,19 @@
       for (const [i, f] of files.entries()) {
         $('startBtn').textContent = files.length > 1 ? `Uploading BOQ ${i + 1} of ${files.length}…` : 'Uploading the BOQ…';
         try {
+          // A BOQ printed to PDF: priced as its Excel, laid out as the PDF, like any client BOQ.
+          if (/\.pdf$/i.test(f.name) && f.file && kind() === 'boq') {
+            const boq = await pdfBoq(f.file);
+            if (!boq) {
+              failed.push(`${f.name}: no BOQ table found in this PDF (ruled rows with a Description column). For a specification choose "Specification".`);
+              continue;
+            }
+            offerWorkbook(boq);
+            const data = toBase64(boq.bytes);
+            ({ jobId: last } = await call('agentStart', { fileName: boq.name, data, margin, drawings, panelSpec: $('panelSpec').value }));
+            if (window.parent !== window) window.parent.postMessage({ type: 'estimation-agent-started', jobId: last, at, project, fileName: boq.name, data }, location.origin);
+            continue;
+          }
           // A specification: an offer pack job. PDFs are read here (their text only).
           if (/\.(docx|pdf|txt)$/i.test(f.name)) {
             const company = $('company').value.trim();
@@ -970,9 +1032,9 @@
       $('startError').textContent = spec ? 'Choose the specification (Word or PDF), or paste its text.' : 'Choose the client BOQ (.xlsx).';
       return;
     }
-    const wrong = files.filter((f) => (spec ? !/\.(docx|pdf|txt)$/i.test(f.name) : !/\.xlsx$/i.test(f.name)));
+    const wrong = files.filter((f) => (spec ? !/\.(docx|pdf|txt)$/i.test(f.name) : !/\.(xlsx|pdf)$/i.test(f.name)));
     if (wrong.length) {
-      $('startError').textContent = spec ? `${wrong[0].name}: a specification is a Word (.docx) or PDF file. For an Excel BOQ choose "BOQ (Excel)".` : `${wrong[0].name}: choose an Excel .xlsx BOQ (save .xls as .xlsx first). For a specification choose "Specification".`;
+      $('startError').textContent = spec ? `${wrong[0].name}: a specification is a Word (.docx) or PDF file. For an Excel BOQ choose "BOQ (Excel)".` : `${wrong[0].name}: choose an Excel .xlsx BOQ (save .xls as .xlsx first) or a BOQ printed to PDF. For a specification choose "Specification".`;
       return;
     }
     if (await start(files)) {
@@ -987,8 +1049,8 @@
   function showKind() {
     const spec = kind() === 'spec';
     const tender = kind() === 'tender';
-    $('fileLabel').textContent = tender ? 'All the tender files (PDF, Excel, Word), one or more' : spec ? 'Specification or scope (Word .docx or PDF), one or more' : 'Client BOQ files (.xlsx, one or more)';
-    $('file').accept = tender ? '.pdf,.xlsx,.xls,.docx' : spec ? '.docx,.pdf' : '.xlsx';
+    $('fileLabel').textContent = tender ? 'All the tender files (PDF, Excel, Word), one or more' : spec ? 'Specification or scope (Word .docx or PDF), one or more' : 'Client BOQ files (.xlsx, or a BOQ printed to PDF; one or more)';
+    $('file').accept = tender ? '.pdf,.xlsx,.xls,.docx' : spec ? '.docx,.pdf' : '.xlsx,.pdf';
     // The paste box (no word limit) for a specification and for a tender; the company name of
     // a tender is its own field.
     show('specOnly', spec || tender);
