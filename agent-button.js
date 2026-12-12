@@ -56,7 +56,7 @@
   let frameReady = false;
   let pending = null; // a pricing request waiting for the panel page to load
 
-  function open() {
+  function open(show = true) {
     if (!frame) {
       frame = document.createElement('iframe');
       frame.title = 'AI Pricing Agent';
@@ -64,7 +64,7 @@
       frame.addEventListener('load', () => { frameReady = true; send(); });
       box.appendChild(frame);
     }
-    panel.style.display = 'block';
+    if (show) panel.style.display = 'block';
   }
   function send() {
     if (!pending || !frameReady || !frame.contentWindow) return;
@@ -137,8 +137,21 @@
     const pickFiles = est.pickFiles;
     const takeDropped = est.takeDropped;
     est.pickFiles = (...a) => Promise.resolve(pickFiles.apply(est, a)).then(remember).then(atUpload);
-    est.takeDropped = (...a) => remember(takeDropped.apply(est, a));
+    // Dropped files go through the same checks as chosen ones (a PDF BOQ becomes its Excel and
+    // starts the 7 steps) before the app takes them; files this script drops for the app itself
+    // ("Add to this project") go straight to the app.
+    const onDrop = est.onDrop;
+    const ready = [];
+    est.onDrop = (fn) => onDrop.call(est, async () => {
+      const got = remember(takeDropped.apply(est));
+      const out = appOnlyDrop ? got : await atUpload(got);
+      appOnlyDrop = false;
+      ready.push(...out);
+      if (out.length) fn();
+    });
+    est.takeDropped = () => ready.splice(0, ready.length);
   }
+  let appOnlyDrop = false;
 
   // Files chosen in the app: tender documents are offered the 7 steps at once, before the app
   // reads them as BOQ lines (the user, 2026-11-23: "website must follow the defined process for
@@ -231,6 +244,11 @@
     });
     return pdfBoqLib;
   }
+  // A PDF BOQ needs no question (the user, 2026-12-12: "It automatically run the applicable steps
+  // in background without asking"): the app gets the Excel laid out as the PDF in its place, so
+  // its lines, quantities and descriptions are the PDF's own, and the 7 steps start in the
+  // background on the AI agent (BOQ checked, costing and step 6 check, the seven checking agents
+  // and the third-party review, offers), with a notice that offers to show their progress.
   async function pdfBoqOffer(list, names) {
     const pdfs = names.filter((n) => /\.pdf$/i.test(n) && chosen.get(n));
     if (!pdfs.length) return null;
@@ -243,37 +261,31 @@
         if (!P.isBoq(pages)) continue;
         const wb = P.workbook(pages);
         const lines = wb.sheets.reduce((k, s) => k + s.rows.filter((r) => typeof r[0] === 'number').length, 0);
-        if (wb.sheets.length) found.push({ name: n, wb, lines });
+        if (wb.sheets.length && lines) found.push({ name: n, wb, lines });
       }
     } catch (e) {
       console.warn('PDF BOQ check failed:', e);
       return null;
     }
     if (!found.length) return null;
+    const out = list.map((f) => {
+      const hit = f && found.find((x) => x.name === f.name);
+      if (!hit) return f;
+      const name = f.name.replace(/\.pdf$/i, '.xlsx');
+      const bytes = new Uint8Array(hit.wb.bytes);
+      chosen.set(name, bytes);
+      return { name, bytes: bytes.slice() };
+    });
     const key = `pdfboq:${found.map((f) => f.name).sort().join('|')}`;
-    if (decided.has(key)) return null;
-    const go = await ask(`<b>${found.length > 1 ? 'These PDFs are BOQs' : 'This PDF is a BOQ'}</b><br>The AI agent turns ${found.length > 1 ? 'them' : 'it'} into Excel laid out exactly as the PDF, then runs your 7 steps on every line and returns the BOQ priced in the same layout:` +
-      `<ul>${found.map((f) => `<li>${esc(f.name)}: ${f.lines} lines (${f.wb.sheets.map((s) => esc(s.name)).join(', ')})</li>`).join('')}</ul>` +
-      'The app itself reads a PDF as text and its Excel does not keep the PDF\'s table.',
-      [{ label: 'Run the 7 steps', value: 'tender', main: true }, { label: 'Download the Excel', value: 'excel' }, { label: 'Read in the app', value: 'app' }]);
-    if (!go) return null;
-    decided.add(key);
-    if (go === 'excel') {
-      for (const f of found) {
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(new Blob([f.wb.bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
-        a.download = f.name.replace(/\.pdf$/i, '.xlsx');
-        document.body.append(a);
-        a.click();
-        a.remove();
-      }
-      return list;
+    if (!decided.has(key)) {
+      decided.add(key);
+      toTender({ names, specs: found.map((f) => f.name) }, project, true);
+      ask(`<b>${found.length > 1 ? 'These PDFs are BOQs' : 'This PDF is a BOQ'}</b><br>The app reads ${found.length > 1 ? 'them' : 'it'} as Excel laid out exactly as the PDF:` +
+        `<ul>${found.map((f) => `<li>${esc(f.name)}: ${f.lines} lines (${f.wb.sheets.map((s) => esc(s.name)).join(', ')})</li>`).join('')}</ul>` +
+        'Your 7 steps are running on the AI agent in the background: every line priced, the costing checked, seven checking agents and an independent review, then the BOQ priced in the same layout with the offers.',
+        [{ label: 'Show progress', value: 'show', main: true }, { label: 'OK', value: null }]).then((v) => { if (v === 'show') open(); });
     }
-    if (go === 'tender') {
-      toTender({ names, specs: found.map((f) => f.name) }, project);
-      return [];
-    }
-    return list;
+    return out;
   }
 
   let pdfjs = null;
@@ -384,15 +396,17 @@
   }
 
   // Opens the agent's Tender form with the tender's files; the person adds the rest and starts.
-  function toTender(t, proj) {
+  // `auto`: started in the background (a PDF BOQ), the panel stays closed.
+  function toTender(t, proj, auto = false) {
     pending = {
       type: 'estimation-agent-tender',
       project: proj,
       title: proj || t.specs[0].replace(/\.[a-z]+$/i, ''),
       files: t.names.filter((n) => chosen.has(n)).map((n) => ({ fileName: n, bytes: chosen.get(n) })),
       missing: t.names.filter((n) => !chosen.has(n)),
+      ...(auto ? { autoStart: true } : {}),
     };
-    open();
+    open(!auto);
     send();
   }
 
@@ -548,6 +562,7 @@
         const dt = new DataTransfer();
         if (text) dt.items.add(new File([text], 'Pasted specification.txt', { type: 'text/plain' }));
         for (const f of attached) dt.items.add(new File([f.bytes], f.name));
+        appOnlyDrop = true;
         window.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
       };
     }

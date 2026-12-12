@@ -1117,6 +1117,12 @@
     if (typeof ev.data.title === 'string' && ev.data.title && !$('tenderTitle').value) $('tenderTitle').value = ev.data.title.slice(0, 120);
     if (typeof ev.data.pasted === 'string' && ev.data.pasted.trim()) { $('specText').value = ev.data.pasted; countSpec(); }
     setFromApp(files, missing);
+    // A BOQ printed to PDF and chosen in the app: the 7 steps start by themselves, in the
+    // background (the user, 2026-12-12: "It automatically run the applicable steps in background
+    // without asking").
+    if (ev.data.autoStart === true && files.length && !missing.length) {
+      if (await startTender(files)) setFromApp([], []);
+    }
   });
 
   // ---- Watch a job ----
@@ -1233,6 +1239,15 @@
         const team = Object.entries(j.team).sort((a, b) => b[1] - a[1]).map(([who, n]) => `${who} ${n}`).join(', ');
         text += `\nEstimation team${j.project ? ` (${j.project} project)` : ''}: ${team}.`;
       }
+    }
+    // The checking chain the output went through: seven agents in turn, then the third-party review.
+    if (j.status === 'done' && Array.isArray(j.verification) && j.verification.length) {
+      text += '\nChecked before the output was written:';
+      for (const r of j.verification) {
+        text += `\n· ${r.agent}: ${r.checked} checked, ${r.fixed} corrected, ${r.flagged} to confirm${r.notAnswered ? `, ${r.notAnswered} not reviewed (no reviewer answered)` : ''}`;
+        if (r.problems && r.problems.length) text += ` (${r.problems.slice(0, 3).join('; ')})`;
+      }
+      text += '\nEach correction and doubt is in the line\'s Review column, marked CHECK.';
     }
     $('jobText').textContent = text;
     $('jobError').textContent = j.status === 'failed' ? j.error : '';
