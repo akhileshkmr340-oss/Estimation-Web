@@ -221,7 +221,7 @@
     pdfBoqLib ||= new Promise((resolve, reject) => {
       if (window.PdfBoq) return resolve(window.PdfBoq);
       const s = document.createElement('script');
-      s.src = new URL('agent/pdf-boq.js?v=1', document.baseURI).href;
+      s.src = new URL('agent/pdf-boq.js?v=2', document.baseURI).href;
       s.onload = () => (window.PdfBoq ? resolve(window.PdfBoq) : reject(new Error('pdf-boq')));
       s.onerror = () => {
         pdfBoqLib = null;

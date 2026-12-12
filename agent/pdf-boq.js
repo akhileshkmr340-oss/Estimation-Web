@@ -253,16 +253,30 @@
       rows.push(row);
     }
     // Text into cells.
+    const cellAt = (r, it) => {
+      const cx = it.x + Math.min(it.w, 2) / 2 + 0.5;
+      return rows[r].cells.find((c) => cx >= c.x0 - 0.5 && cx < c.x1 + 0.5) || rows[r].cells.find((c) => it.x >= c.x0 - 1 && it.x < c.x1);
+    };
+    const placed = [];
     for (const it of page.items) {
       const cy = it.y + it.h / 2;
       if (cy < top || cy >= bottom) continue;
-      const cx = it.x + Math.min(it.w, 2) / 2 + 0.5;
       const r = rows.findIndex((row, i) => i >= bandStart && cy >= row.y0 && cy < row.y1);
       if (r < 0) continue;
-      const cell = rows[r].cells.find((c) => cx >= c.x0 - 0.5 && cx < c.x1 + 0.5) || rows[r].cells.find((c) => it.x >= c.x0 - 1 && it.x < c.x1);
-      if (!cell) continue;
-      (cell.cont || cell).items.push(it);
+      const cell = cellAt(r, it);
+      if (cell) placed.push({ it, r, cell });
     }
+    // A cell's second line that the row's height cut off (Excel prints it, hidden, over the row
+    // below: "Supply of Loading/Unloading & Lifter Equipments" / ":- Genie boom up to 8meter
+    // height") lands in the next row by position. The page draws cell by cell, so a line drawn
+    // between two parts of one row belongs to that row.
+    for (let i = 1; i < placed.length - 1; i++) {
+      const [a, p, b] = [placed[i - 1], placed[i], placed[i + 1]];
+      if (a.r !== b.r || p.r <= a.r) continue;
+      const cell = cellAt(a.r, p.it);
+      if (cell) Object.assign(p, { r: a.r, cell });
+    }
+    for (const { it, cell } of placed) (cell.cont || cell).items.push(it);
     for (const row of rows.slice(bandStart)) {
       for (const cell of row.cells) {
         if (cell.cont) continue;
